@@ -102,6 +102,9 @@ runValkeyServerInBackground() {
 
     log "VALKEY" "Started Valkey Server In Background"
     cp /usr/local/etc/valkey/default.conf /data/default.conf
+    if [ "$standby_dc" = "true" ]; then
+        configureStandbyDataCenterReplica
+    fi
     exec valkey-server /data/default.conf $args &
     valkey_server_pid=$!
 }
@@ -110,11 +113,52 @@ runValkey(){
 
     setUpValkeyArgs
     runValkeyServerInBackground
-    loadInitData
+    # A standby data center gets its data from the active one; it is read only.
+    if [ "$standby_dc" != "true" ]; then
+        loadInitData
+    fi
 
     log "VALKEY" "Bringing back valkey server in foreground. Adios"
     wait $valkey_server_pid
 }
+
+# A distributed Redis runs one Redis per data center (DC). The pod of a standby DC
+# replicates from the active master instead of serving writes. The operator ships the
+# DC state ConfigMap, mounted at $DC_STATE_DIR; a pod waits for it rather than guess
+# (fail closed). This script runs under /bin/sh, so it sticks to POSIX shell.
+dcStateValue() {
+    cat "${DC_STATE_DIR:-/var/run/kubedb/dc-state}/$1" 2>/dev/null || true
+}
+
+waitForDCState() {
+    while [ -z "$(dcStateValue activeDC)" ]; do
+        log "DC" "Waiting for the DC state in ${DC_STATE_DIR:-/var/run/kubedb/dc-state}"
+        sleep 2
+    done
+}
+
+isStandbyDataCenter() {
+    [ -n "${DC_NAME:-}" ] || return 1
+    waitForDCState
+    [ "$(dcStateValue activeDC)" != "$DC_NAME" ]
+}
+
+# configureStandbyDataCenterReplica appends the replication settings of the standby
+# DC pod to /data/default.conf.
+configureStandbyDataCenterReplica() {
+    dc_master_host=$(dcStateValue primaryHost)
+    dc_master_port=$(dcStateValue primaryPort)
+    log "DC" "Standby data center $DC_NAME: replicating from the active data center at $dc_master_host"
+    echo "replica-priority 0" >>/data/default.conf
+    echo "replicaof $dc_master_host ${dc_master_port:-6379}" >>/data/default.conf
+}
+
+# A distributed standalone Redis runs one pod per data center; the pod of a standby
+# data center replicates from the active one.
+standby_dc=false
+if isStandbyDataCenter; then
+    standby_dc=true
+fi
 
 args=$*
 if printf '%s' "$VALKEYCLI_AUTH" | grep -q '^vs://'; then
