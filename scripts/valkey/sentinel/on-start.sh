@@ -246,6 +246,55 @@ function findMasterState() {
     getState "$INFO_FROM_SENTINEL"
 }
 
+# masterDownInAnySentinel returns 0 when any sentinel flags the registered master as
+# s_down, o_down or disconnected.
+function masterDownInAnySentinel() {
+    for ((i = 0; i < $sentinel_replica_count; i++)); do
+        findMasterState "$SENTINEL_NAME-$i"
+        if [[ "$s_down" == "true" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# healthyReplicaInSentinel returns 0 when a sentinel lists a replica of the registered
+# master that it does not flag as s_down, o_down or disconnected: a replica it can promote.
+function healthyReplicaInSentinel() {
+    local replicas line found=0
+    replicas=$(timeout 3 valkey-cli -h "$SENTINEL_GOVERNING_SERVICE" -p 26379 ${sentinel_args[@]} sentinel replicas "$VALKEY_CLUSTER_REGISTERED_NAME" 2>/dev/null)
+    for line in $replicas; do
+        if [[ "$line" == "flags" ]]; then
+            found=1
+            continue
+        fi
+        if [[ "$found" == "1" ]]; then
+            found=0
+            if [[ ! "$line" =~ s_down|o_down|disconnected ]]; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+# waitForFailoverAwayFrom waits up to FAILOVER_WAIT_SECONDS (default 60) for the
+# sentinels to name a master other than $1, re-reading the master address each time.
+function waitForFailoverAwayFrom() {
+    local waited=0 limit=${FAILOVER_WAIT_SECONDS:-60}
+    while [ $waited -lt $limit ]; do
+        getMasterHost
+        if [ "${VALKEY_MASTER_DNS:-0}" != "$1" ]; then
+            log "INFO" "Sentinel failed over to ${VALKEY_MASTER_DNS}, starting as its replica"
+            return 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    log "WARNING" "Sentinel did not fail over within ${limit}s, starting as master"
+    return 1
+}
+
 function CheckIfMasterIsNotInSDownState() {
     while true; do
         for ((i = 0; i < $sentinel_replica_count; i++)); do
@@ -261,12 +310,73 @@ function CheckIfMasterIsNotInSDownState() {
 
 }
 
+# getMyIP prints the address the governing Service $1 lists for this pod. A KubeSlice
+# (*.slice.local) Service lists the slice IP, which KubeSlice sets in the
+# kubeslice.io/nsmIP pod label once the pod joins the slice and the operator exposes
+# as the file $SLICE_POD_IP_FILE. Any other Service lists the pod IP. Only a
+# distributed Cluster mode Redis uses a slice governing Service; the pods of a
+# distributed Sentinel mode Redis and its sentinels use the DC local one.
+getMyIP() {
+    if [[ "${1:-}" == *.slice.local ]]; then
+        local ip=""
+        while [[ -z "$ip" ]]; do
+            ip=$(cat "${SLICE_POD_IP_FILE:-/etc/podip/podip}" 2>/dev/null || true)
+            [[ -z "$ip" ]] && sleep 1
+        done
+        echo "$ip"
+        return
+    fi
+    hostname -i
+}
+
+# A distributed Redis runs one Redis per data center (DC); only the active DC's
+# sentinels elect a master. A pod of a standby DC replicates across data centers
+# instead: the DC leader (ordinal 0) from the active master, every other pod from the
+# leader. The sentinels of a standby DC are parked (they monitor nothing), so a pod of
+# a standby DC never talks to them. The operator ships the DC state ConfigMap, mounted
+# at $DC_STATE_DIR; a pod waits for it rather than guess (fail closed).
+function dcStateValue() {
+    cat "${DC_STATE_DIR:-/var/run/kubedb/dc-state}/$1" 2>/dev/null || true
+}
+
+function waitForDCState() {
+    while [[ -z "$(dcStateValue activeDC)" ]]; do
+        log "DC" "Waiting for the DC state in ${DC_STATE_DIR:-/var/run/kubedb/dc-state}"
+        sleep 2
+    done
+}
+
+function isStandbyDataCenter() {
+    [[ -n "${DC_NAME:-}" ]] || return 1
+    waitForDCState
+    [[ "$(dcStateValue activeDC)" != "$DC_NAME" ]]
+}
+
+# configureStandbyDataCenterReplica appends the replication settings of a standby DC
+# pod to /data/default.conf.
+function configureStandbyDataCenterReplica() {
+    local master_host master_port
+    if [[ "$HOSTNAME" == "$DATABASE_NAME-0" ]]; then
+        master_host=$(dcStateValue primaryHost)
+        master_port=$(dcStateValue primaryPort)
+        log "DC" "Standby data center $DC_NAME: replicating from the active data center at $master_host"
+        # The active DC's sentinels see this pod in the master's replica list; they must
+        # never promote a pod of another data center.
+        echo "replica-priority 0" >>/data/default.conf
+    else
+        master_host="$DATABASE_NAME-0.$DATABASE_GOVERNING_SERVICE"
+        master_port=6379
+        log "DC" "Standby data center $DC_NAME: replicating from the data center leader $master_host"
+    fi
+    echo "replicaof $master_host ${master_port:-6379}" >>/data/default.conf
+}
+
 flag=1
 # Gets all the IP address behind Valkey Governing Service and check if my ip is there
 # So basically we are waiting until current node is discovered by governing service
 not_exists_dns_entry() {
     # Gets IP of host pod
-    myip=$(hostname -i)
+    myip=$(getMyIP "$DATABASE_GOVERNING_SERVICE")
 
     log "INFO" "Check if $DATABASE_GOVERNING_SERVICE contains the IP of this pod: ${myip}"
     if [[ -z "$(getent ahosts "$DATABASE_GOVERNING_SERVICE" | grep "^${myip}")" ]]; then
@@ -307,10 +417,28 @@ while [[ flag -ne 0 ]]; do
     sleep 1
 done
 
+if isStandbyDataCenter; then
+    configureStandbyDataCenterReplica
+    args=$@
+    if printf '%s' "$VALKEYCLI_AUTH" | grep -q '^vs://'; then
+      args=("${args[@]:2}")
+    fi
+    exec valkey-server /data/default.conf $args
+fi
+
 ## as default down after ms is 5s, so we need give a sleep at new node, at-least 5s or greater time
 sleep 5
 isReadyAllSentinel
 getMasterHost
+# The sentinels still name this pod as master, but it was down long enough for them to
+# flag it, and a healthy replica exists: they are failing over (or will) to that replica.
+# Starting as master now and re-registering it (see below) would abort that failover and
+# leave the promoted replica as a second master. Wait for the failover instead.
+self_dns="$HOSTNAME.$DATABASE_GOVERNING_SERVICE"
+if [[ "${#VALKEY_SENTINEL_INFO[@]}" == "2" && "${VALKEY_MASTER_DNS:-0}" == "$self_dns" ]] && masterDownInAnySentinel && healthyReplicaInSentinel; then
+    log "INFO" "Sentinel marks this master down and has a healthy replica: waiting for its failover"
+    waitForFailoverAwayFrom "$self_dns"
+fi
 args=$@
 if printf '%s' "$VALKEYCLI_AUTH" | grep -q '^vs://'; then
   args=("${args[@]:2}")

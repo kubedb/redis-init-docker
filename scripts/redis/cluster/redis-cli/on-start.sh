@@ -9,6 +9,31 @@ log() (
     echo "$(timestamp) [$script_name] [$type] $msg" | tee -a /tmp/log.txt
 )
 . /scripts/branch-prep.sh
+
+# A distributed Redis in Cluster mode is ONE Redis Cluster across the data centers (DCs):
+# the active DC holds the master of every shard (and its local replicas), and every
+# standby DC holds replicas of every shard. The active DC's pods create the cluster as a
+# single cluster Redis does. A standby DC's pod starts empty, with
+# cluster-replica-no-failover so it never takes a shard over on its own, and waits: the
+# operator joins it to its shard's master (CLUSTER MEET, then CLUSTER REPLICATE). The
+# operator ships the DC state ConfigMap, mounted at $DC_STATE_DIR; a pod waits for it
+# rather than guess (fail closed). This script runs under /bin/sh: POSIX shell only.
+dcStateValue() {
+    cat "${DC_STATE_DIR:-/var/run/kubedb/dc-state}/$1" 2>/dev/null || true
+}
+
+waitForDCState() {
+    while [ -z "$(dcStateValue activeDC)" ]; do
+        log "DC" "Waiting for the DC state in ${DC_STATE_DIR:-/var/run/kubedb/dc-state}"
+        sleep 2
+    done
+}
+
+isStandbyDataCenter() {
+    [ -n "${DC_NAME:-}" ] || return 1
+    waitForDCState
+    [ "$(dcStateValue activeDC)" != "$DC_NAME" ]
+}
 #Checks if auth password and tls certificate files exist on the node
 #if yes, add them on the argument string
 setUpRedisArgs() {
@@ -716,6 +741,11 @@ loadInitData() {
 startRedisServerInBackground() {
     log "REDIS" "Started Redis Server In Background"
     cp /usr/local/etc/redis/default.conf /data/default.conf
+    if [ "$standby_dc" = true ]; then
+        # A replica of a standby data center never fails its master over: the
+        # masters stay in the active data center.
+        echo "cluster-replica-no-failover yes" >>/data/default.conf
+    fi
 
     # if preferred endpoint type is ip
     if [ "$endpoint_type" = "$default_endpoint_type" ]
@@ -777,10 +807,21 @@ runRedis() {
         log "BRANCH" "failed to detach nodes.conf"
         exit 1
     }
+    standby_dc=false
+    if isStandbyDataCenter; then
+        standby_dc=true
+        log "DC" "Standby data center $DC_NAME: this node joins the cluster of the active data center $(dcStateValue activeDC) as a replica"
+    fi
     setupInitialThings
     startRedisServerInBackground
-    processRedisNode
-    loadInitData
+    if [ "$standby_dc" = true ]; then
+        # The operator joins this node to its shard's master. A standby data center
+        # gets its data from the active one, so init scripts never run here.
+        log "DC" "Waiting for the operator to join this node to its shard master"
+    else
+        processRedisNode
+        loadInitData
+    fi
 
     log "REDIS" "Bringing back redis server in foreground. Adios"
     wait $redis_server_pid

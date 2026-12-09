@@ -62,9 +62,28 @@ function setSentinelConf() {
     fi
 }
 
+# getMyIP prints the address the governing Service $1 lists for this pod. A KubeSlice
+# (*.slice.local) Service lists the slice IP, which KubeSlice sets in the
+# kubeslice.io/nsmIP pod label once the pod joins the slice and the operator exposes
+# as the file $SLICE_POD_IP_FILE. Any other Service lists the pod IP. Only a
+# distributed Cluster mode Redis uses a slice governing Service; the pods of a
+# distributed Sentinel mode Redis and its sentinels use the DC local one.
+getMyIP() {
+    if [[ "${1:-}" == *.slice.local ]]; then
+        local ip=""
+        while [[ -z "$ip" ]]; do
+            ip=$(cat "${SLICE_POD_IP_FILE:-/etc/podip/podip}" 2>/dev/null || true)
+            [[ -z "$ip" ]] && sleep 1
+        done
+        echo "$ip"
+        return
+    fi
+    hostname -i
+}
+
 flag=1
 not_exists_dns_entry() {
-    myip=$(hostname -i)
+    myip=$(getMyIP "$GOVERNING_SERVICE")
     if [[ -z "$(getent ahosts "$GOVERNING_SERVICE" | grep "^${myip}")" ]]; then
         log "WARNING" "$GOVERNING_SERVICE does not contain the IP of this pod: ${myip}"
         flag=1
