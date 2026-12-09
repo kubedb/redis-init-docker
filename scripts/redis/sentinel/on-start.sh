@@ -247,6 +247,55 @@ function findMasterState() {
     getState "$INFO_FROM_SENTINEL"
 }
 
+# masterDownInAnySentinel returns 0 when any sentinel flags the registered master as
+# s_down, o_down or disconnected.
+function masterDownInAnySentinel() {
+    for ((i = 0; i < $sentinel_replica_count; i++)); do
+        findMasterState "$SENTINEL_NAME-$i"
+        if [[ "$s_down" == "true" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# healthyReplicaInSentinel returns 0 when a sentinel lists a replica of the registered
+# master that it does not flag as s_down, o_down or disconnected: a replica it can promote.
+function healthyReplicaInSentinel() {
+    local replicas line found=0
+    replicas=$(timeout 3 redis-cli -h "$SENTINEL_GOVERNING_SERVICE" -p 26379 ${sentinel_args[@]} sentinel replicas "$REDIS_CLUSTER_REGISTERED_NAME" 2>/dev/null)
+    for line in $replicas; do
+        if [[ "$line" == "flags" ]]; then
+            found=1
+            continue
+        fi
+        if [[ "$found" == "1" ]]; then
+            found=0
+            if [[ ! "$line" =~ s_down|o_down|disconnected ]]; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+# waitForFailoverAwayFrom waits up to FAILOVER_WAIT_SECONDS (default 60) for the
+# sentinels to name a master other than $1, re-reading the master address each time.
+function waitForFailoverAwayFrom() {
+    local waited=0 limit=${FAILOVER_WAIT_SECONDS:-60}
+    while [ $waited -lt $limit ]; do
+        getMasterHost
+        if [ "${REDIS_MASTER_DNS:-0}" != "$1" ]; then
+            log "INFO" "Sentinel failed over to ${REDIS_MASTER_DNS}, starting as its replica"
+            return 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    log "WARNING" "Sentinel did not fail over within ${limit}s, starting as master"
+    return 1
+}
+
 function CheckIfMasterIsNotInSDownState() {
     while true; do
         for ((i = 0; i < $sentinel_replica_count; i++)); do
@@ -382,6 +431,15 @@ fi
 sleep 5
 isReadyAllSentinel
 getMasterHost
+# The sentinels still name this pod as master, but it was down long enough for them to
+# flag it, and a healthy replica exists: they are failing over (or will) to that replica.
+# Starting as master now and re-registering it (see below) would abort that failover and
+# leave the promoted replica as a second master. Wait for the failover instead.
+self_dns="$HOSTNAME.$DATABASE_GOVERNING_SERVICE"
+if [[ "${#REDIS_SENTINEL_INFO[@]}" == "2" && "${REDIS_MASTER_DNS:-0}" == "$self_dns" ]] && masterDownInAnySentinel && healthyReplicaInSentinel; then
+    log "INFO" "Sentinel marks this master down and has a healthy replica: waiting for its failover"
+    waitForFailoverAwayFrom "$self_dns"
+fi
 args=$@
 if printf '%s' "$REDISCLI_AUTH" | grep -q '^vs://'; then
   args=("${args[@]:2}")

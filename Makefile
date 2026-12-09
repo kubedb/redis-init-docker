@@ -1,9 +1,13 @@
 SHELL=/bin/bash -o pipefail
 
-REGISTRY   ?= ghcr.io/kubedb
+REGISTRY   ?= hiranmoy28
 BIN        ?= redis-init
 IMAGE      := $(REGISTRY)/$(BIN)
 TAG        ?= $(shell git describe --tags --exact-match --abbrev=0 2>/dev/null || echo "")
+
+# redis-node-finder commit, branch, tag or refs/pull/<n>/head the image builds from source.
+# Empty keeps the default pinned in the Dockerfile.
+NODE_FINDER_REF ?=
 
 DOCKER_PLATFORMS := linux/amd64 linux/arm64
 PLATFORM         ?= linux/$(subst x86_64,amd64,$(subst aarch64,arm64,$(shell uname -m)))
@@ -26,7 +30,7 @@ all-push: $(addprefix push-, $(subst /,_,$(DOCKER_PLATFORMS)))
 .PHONY: container
 container:
 	@echo "container: $(IMAGE):$(VERSION)"
-	@docker buildx build --platform $(PLATFORM) --load --pull -t $(IMAGE):$(VERSION) -f Dockerfile .
+	@docker buildx build --platform $(PLATFORM) --load --pull $(if $(NODE_FINDER_REF),--build-arg NODE_FINDER_REF=$(NODE_FINDER_REF)) -t $(IMAGE):$(VERSION) -f Dockerfile .
 	@echo
 
 push: container
