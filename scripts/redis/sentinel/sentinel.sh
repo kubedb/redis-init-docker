@@ -22,6 +22,13 @@ function setUpArgs() {
             exit 1
         fi
         tls_args=("--tls --cert ${client_cert} --key ${client_key} --cacert ${ca_crt}")
+        # redis-cli 8.12+ checks that the server certificate matches the host it
+        # connects to, and other pods are reached by IP, which the certificates don't
+        # carry. Skip only that host check when this redis-cli supports it; the CA is
+        # still verified. Older redis-cli versions don't check the host at all.
+        if redis-cli --help 2>&1 | grep -q -- --no-verify-hostname; then
+            tls_args=("${tls_args[0]} --no-verify-hostname")
+        fi
     fi
     log "TLS" "${tls_args[@]}"
 }
